@@ -16,7 +16,7 @@ class WebScraperFactory:
     """
 
     def __init__(self) -> None:
-        self._domain_map: Dict[str, IWebScraper] = {}
+        self._domain_map: dict[str, IWebScraper] = {}
         self._default_scraper: IWebScraper = DefaultWebScraper()
 
     # ------------------------------------------------------------------

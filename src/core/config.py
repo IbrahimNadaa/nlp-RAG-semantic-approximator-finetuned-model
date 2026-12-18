@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     RABBITMQ_QUEUE_NAME: str = "embeddings_queue"
     QUEUE_ENABLED: bool = False  # Set to True to use queue-based processing
     
+    DEFAULT_PARSER_BASE_URL: str = ""
+
     # Content filtering - paragraphs containing these strings will be skipped
     SKIP_PARAGRAPHS_CONTAINING: List[str] = ["تم الإرسال بنجاح، شكراً لك!"]
     

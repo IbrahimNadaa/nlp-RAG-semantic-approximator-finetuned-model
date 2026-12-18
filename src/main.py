@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 from .app_routes import base_router
 from .modules.data import register_data_module
 from .modules.data.dependencies import get_web_scraper_factory
@@ -144,12 +145,9 @@ async def lifespan(app_instance: FastAPI):
     
     # ----- Register domain-specific web scrapers -----
     scraper_factory = get_web_scraper_factory()
-    # The DefaultWebScraper is already set as the fallback.
-    # Register it (or other IWebScraper implementations) for specific domains:
-    scraper_factory.register("https://mxy.com", DefaultWebScraper())
-
-    
-    # scraper_factory.register("example.com", CustomScraper())
+    hostname = urlparse(settings.DEFAULT_PARSER_BASE_URL).hostname
+    if hostname:
+        scraper_factory.register(hostname.removeprefix("www."), DefaultWebScraper())
     logger.info("Web scraper factory configured")
 
     # Register all modules with app instance (includes router registration)
