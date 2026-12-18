@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 from ...core.base_dtos import ResponseDto
 from ...contracts.data import SearchSimilarParagraphsRequestDto, SearchSimilarParagraphsResponseDto
+from ...contracts.data.article_source import ArticleSource
 from .dtos.responses import AnswerResponseDto
 from .dependencies import RagServiceDep
 from ...core.security import limiter, verify_api_key
@@ -14,6 +15,9 @@ router = APIRouter(dependencies=[Depends(verify_api_key)])
 class AskWithContextRequestDto(BaseModel):
     """Request DTO for ask-with-context endpoint."""
     question: str = Field(..., description="Question to ask ChatGPT (also used to search for context)")
+    source: ArticleSource | None = Field(
+        None, description="Scraper name to filter context by. Omit or pass null to search all sources."
+    )
     limit: Optional[int] = Field(3, description="Maximum number of context paragraphs", ge=1, le=10)
     similarity_threshold: Optional[float] = Field(0.5, description="Minimum similarity score", ge=0.0, le=1.0)
     temperature: Optional[float] = Field(0.7, description="ChatGPT temperature", ge=0.0, le=2.0)
@@ -30,8 +34,7 @@ async def search_context(
     """
     Search for similar paragraphs from the data module.
     
-    This endpoint calls the data module's search-similar-paragraphs endpoint,
-    demonstrating inter-module communication using the type-safe ModulesHttpClient.
+    The data module searches all sources unless a scraper name is provided.
     
     Args:
         search_request: Search request containing text query and parameters
@@ -66,6 +69,7 @@ async def ask_with_context(
     """
     return await rag_service.ask_with_context(
         question=ask_request.question,
+        source=ask_request.source,
         limit=ask_request.limit,
         similarity_threshold=ask_request.similarity_threshold,
         temperature=ask_request.temperature,

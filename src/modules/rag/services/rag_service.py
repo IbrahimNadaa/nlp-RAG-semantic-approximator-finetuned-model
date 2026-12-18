@@ -2,6 +2,7 @@
 from typing import Optional
 from ....core.base_dtos import ResponseDto
 from ....contracts.data import SearchSimilarParagraphsRequestDto, SearchSimilarParagraphsResponseDto
+from ....contracts.data.article_source import ArticleSource
 from ..dtos.responses import AnswerResponseDto
 from ....abstractions.interfaces.llm_provider_interface import ILLMProvider
 from ....shared.event_bus import send as bus_send
@@ -52,6 +53,7 @@ class RagService:
         similarity_threshold: float = 0.5,
         temperature: float = 0.7,
         max_tokens: int = 1000,
+        source: ArticleSource | None = None,
     ) -> ResponseDto[AnswerResponseDto]:
         """
         Search for context and ask ChatGPT a question based on that context.
@@ -65,6 +67,7 @@ class RagService:
             similarity_threshold: Minimum similarity score
             temperature: ChatGPT temperature
             max_tokens: Maximum tokens in response
+            source: Restrict context to a scraper name, or None for all sources
             
         Returns:
             ResponseDto containing ChatGPT's answer with context sources
@@ -72,6 +75,7 @@ class RagService:
         # Step 1: Search for relevant context using the question
         search_request = SearchSimilarParagraphsRequestDto(
             text=question,
+            source=source,
             limit=limit,
             threshold=similarity_threshold,
             min_words=20

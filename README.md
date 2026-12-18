@@ -232,6 +232,34 @@ All settings via environment variables (`.env`). See `.env.example` for the full
 | `POST` | `/process-articles-without-embeddings` | — | Backfill embeddings for existing articles |
 | `GET` | `/random-articles?limit=10` | — | Random articles with SEO metadata |
 
+#### Choosing an article source
+
+Each scraper supplies a stable, case-sensitive name through `get_scraper_name()`. Run
+`alembic upgrade head` before deploying this change. Older articles keep `NULL` in
+the database and appear as `DefaultWebScraper` in responses and filters.
+
+- `POST /api/data/process` selects a scraper from the URL domain. You can also supply
+  `source` in the JSON body to choose the registered domain scraper or the default.
+  An unavailable scraper fails the request. Processing the same URL again replaces
+  its content and records the scraper that actually ran.
+- `POST /api/data/search-similar`, `POST /api/data/search-similar-paragraphs`,
+  `POST /api/rag/search-context` and `POST /api/rag/ask-with-context` accept
+  `source` in the JSON body. Omit it or send `null` for one ranking across all sources.
+  The filter applies before the result limit. A URL used as a search query still uses
+  its own domain's scraper.
+- `GET /api/data/random-articles`, `POST /api/data/compute-article-embeddings`
+  and `POST /api/data/process-articles-without-embeddings` accept a query parameter
+  such as `?source=DefaultWebScraper`. Omit it to include every source.
+
+A source with no matching articles yields no matches. Article and paragraph results
+include each article's effective `source`. RAG answers keep their existing article-title citations.
+
+When a new scraper is ready, implement `IWebScraper` and register the domain in
+`src/main.py` at startup. For example, a future scraper returning `"LinkedInScraper"`
+from `get_scraper_name()` can be registered with
+`scraper_factory.register("linkedin.com", LinkedInScraper())`. Its articles can then
+be retrieved with `"source": "LinkedInScraper"` without changing the search code.
+
 <details>
 <summary>Example requests</summary>
 
@@ -246,14 +274,14 @@ Content-Type: application/json
 POST /api/data/search-similar
 Content-Type: application/json
 
-{ "url": "https://example.com/article", "limit": 10, "threshold": 0.7 }
+{ "url": "https://example.com/article", "source": null, "limit": 10, "threshold": 0.7 }
 ```
 
 ```http
 POST /api/data/search-similar-paragraphs
 Content-Type: application/json
 
-{ "text": "search query text", "limit": 10, "threshold": 0.5, "min_words": 10 }
+{ "text": "search query text", "source": "DefaultWebScraper", "limit": 10, "threshold": 0.5, "min_words": 10 }
 ```
 
 </details>
@@ -287,7 +315,7 @@ Content-Type: application/json
     "message": "AI-generated answer grounded in your data...",
     "tokens_used": 450,
     "context_used": true,
-    "sources": ["https://example.com/article1"],
+    "sources": ["Example article title"],
     "cost": 0.0012
   },
   "status_code": 200,
@@ -399,7 +427,7 @@ PostgreSQL with pgvector extension — four tables:
 
 | Table | Purpose |
 |-------|---------|
-| `articles` | Scraped content with flattened SEO metadata (meta tags, Open Graph, Twitter Cards as JSON) |
+| `articles` | Scraper source and scraped content with flattened SEO metadata (meta tags, Open Graph, Twitter Cards as JSON) |
 | `article_paragraphs` | Individual paragraphs with `order_index`, FK → `articles` |
 | `paragraph_embeddings_1024` | 1024-dim vector per paragraph, HNSW indexed (`m=16`, `ef_construction=64`, cosine) |
 | `article_embedding_1024` | 1024-dim vector per article (mean of paragraph vectors), HNSW indexed |

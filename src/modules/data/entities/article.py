@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from typing import List, Dict, Any, Optional
 import json
+from ....contracts.data.article_source import SOURCE_MAX_LENGTH
 from ....core.base import Base
 
 
@@ -19,6 +20,7 @@ class Article(Base):
     # Article content
     title = Column(String(500), nullable=False, index=True)
     url = Column(String(2000), nullable=False, unique=True, index=True)
+    source = Column(String(SOURCE_MAX_LENGTH), nullable=True, index=True)
     author = Column(String(255), nullable=True, index=True)
     last_update = Column(String(255), nullable=True)
     

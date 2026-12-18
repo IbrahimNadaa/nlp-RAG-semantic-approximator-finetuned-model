@@ -13,7 +13,8 @@ import numpy as np
 from sqlalchemy.orm import selectinload
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from  ....contracts.data import SimilarParagraph, SearchSimilarParagraphsRequestDto , SearchSimilarParagraphsResponseDto
+from ....contracts.data import SimilarParagraph, SearchSimilarParagraphsRequestDto, SearchSimilarParagraphsResponseDto
+from ....contracts.data.article_source import effective_source
 from ..dtos.requests import ProcessFileDto, SearchSimilarDto
 from ..dtos.responses import (
     ProcessFileResponseDto, 
@@ -75,13 +76,14 @@ class DataService:
         """
         try:
             url = unquote(str(process_dto.url))
-            scraper = self._scraper_factory.get_scraper(url)
+            scraper = self._scraper_factory.get_scraper(url, source=process_dto.source)
             scraped_data = await scraper.scrape_url(url)
             
             if not scraped_data or not scraped_data.get("title"):
                 return ResponseDto[ProcessFileResponseDto].fail(1001, "urlNotValid")
             
-            article = await self._save_to_database(url, scraped_data)
+            source = effective_source(scraper.get_scraper_name())
+            article = await self._save_to_database(url, scraped_data, source)
             response_data = self._build_response_from_article(article)
             
             return ResponseDto[ProcessFileResponseDto].success(response_data)
@@ -90,16 +92,17 @@ class DataService:
             logger.error(f"Error processing URL {url}: {str(e)}", exc_info=True)
             return ResponseDto[ProcessFileResponseDto].fail(1002, f"Error processing URL: {str(e)}")
     
-    async def _save_to_database(self, url: str, scraped_data: dict) -> Article:
+    async def _save_to_database(self, url: str, scraped_data: dict, source: str) -> Article:
         """Save or update article data in database."""
         async with self._session_factory() as session:
             # Check if exists to delete old paragraphs
             existing = await self._article_repository.get_by_url(session, url)
+            source_changed = existing is not None and effective_source(existing.source) != source
             if existing:
                 await self._article_repository.delete_paragraphs(session, existing.id)
             
             # Upsert article
-            article = await self._article_repository.upsert_article(session, url, scraped_data)
+            article = await self._article_repository.upsert_article(session, url, scraped_data, source=source)
             
             # Save paragraphs
             paragraph_texts = scraped_data.get("article_text_paragraphs", [])
@@ -109,24 +112,25 @@ class DataService:
             
             logger.info(f"Saved {len(paragraph_data)} paragraphs for article {article.id}")
             
-            # Invalidate cache before embedding to avoid stale results on embedding failure
-            await cache_service.invalidate_url(url)
-            
-            # Process embeddings
             settings = get_settings()
-            if settings.QUEUE_ENABLED:
-                # Commit transaction BEFORE queueing to avoid race condition
-                await session.commit()
-                logger.info(f"Committed article {article.id} to database")
-                
-                # Now queue the message - consumer will find the committed data
-                await self._queue_embeddings_generation(article.id, paragraph_data)
-                logger.info(f"Queued embeddings generation for article {article.id}")
-            else:
+            if not settings.QUEUE_ENABLED:
                 await self._embedding_service.generate_and_save_all(
                     session, article.id, paragraph_data
                 )
-            
+
+            # Publish work and invalidate cached results only after the replacement is visible.
+            if session.in_transaction():
+                await session.commit()
+            if source_changed:
+                # The article can appear in results cached under other query URLs.
+                await cache_service.clear_all_similarity_cache()
+            else:
+                await cache_service.invalidate_url(url)
+
+            if settings.QUEUE_ENABLED:
+                await self._queue_embeddings_generation(article.id, paragraph_data)
+                logger.info(f"Queued embeddings generation for article {article.id}")
+
             # Reload with paragraphs for response
             stmt = select(Article).where(Article.id == article.id).options(
                 selectinload(Article.paragraphs)
@@ -203,7 +207,9 @@ class DataService:
             p.content for p in sorted(article.paragraphs, key=lambda x: x.order_index)
         ]
         
+        source = effective_source(article.source)
         scraped_data = {
+            "source": source,
             "title": article.title,
             "author": article.author,
             "last_update": article.last_update,
@@ -213,6 +219,7 @@ class DataService:
         
         return ProcessFileResponseDto(
             scraped_data=scraped_data,
+            source=source,
             title=article.title,
             author=article.author,
             last_update=article.last_update,
@@ -272,24 +279,16 @@ class DataService:
             cached_results = await cache_service.get_cached_results(
                 url=decoded_url,
                 requested_limit=search_dto.limit,
-                threshold=threshold
+                threshold=threshold,
+                source=search_dto.source,
             )
             
             if cached_results is not None:
                 scraped_data = await scraper.scrape_url(decoded_url)
                 query_paragraphs = scraped_data.get("article_text_paragraphs", [])
                 
-                similar_articles = [
-                    SimilarArticle(
-                        article_id=r['article_id'],
-                        title=r['title'],
-                        url=r['url'],
-                        similarity_score=r['similarity_score'],
-                        paragraphs=r.get('paragraphs', [])
-                    )
-                    for r in cached_results
-                ]
-                
+                similar_articles = [SimilarArticle(**row) for row in cached_results]
+
                 return ResponseDto[SearchSimilarResponseDto].success(
                     SearchSimilarResponseDto(
                         query_url=decoded_url,
@@ -327,23 +326,15 @@ class DataService:
                     query_embedding=query_embedding,
                     exclude_url=decoded_url,
                     limit=search_dto.limit,
-                    threshold=search_dto.threshold
+                    threshold=search_dto.threshold,
+                    source=search_dto.source,
                 )
             
             query_duration = time.time() - query_start
             logger.info(f"Similarity search completed in {query_duration:.2f}s")
             
-            similar_articles = [
-                SimilarArticle(
-                    article_id=r['article_id'],
-                    title=r['title'],
-                    url=r['url'],
-                    similarity_score=r['similarity_score'],
-                    paragraphs=r['paragraphs']
-                )
-                for r in results
-            ]
-            
+            similar_articles = [SimilarArticle(**row) for row in results]
+
             # Cache results
             settings = get_settings()
             await cache_service.set_cached_results(
@@ -351,7 +342,8 @@ class DataService:
                 results=results,
                 limit=search_dto.limit,
                 threshold=search_dto.threshold,
-                ttl=settings.CACHE_TTL
+                ttl=settings.CACHE_TTL,
+                source=search_dto.source,
             )
             
             logger.info(f"Found {len(similar_articles)} similar articles for {decoded_url}")
@@ -368,11 +360,11 @@ class DataService:
             logger.error(f"Error searching for similar articles: {str(e)}", exc_info=True)
             return ResponseDto[SearchSimilarResponseDto].fail(1009, f"Search failed: {str(e)}")
     
-    async def compute_article_embeddings(self) -> ResponseDto[dict]:
+    async def compute_article_embeddings(self, source: str | None = None) -> ResponseDto[dict]:
         """Compute article-level embeddings by averaging paragraph embeddings."""
         try:
             async with self._session_factory() as session:
-                articles = await self._article_repository.get_all_articles(session)
+                articles = await self._article_repository.get_all_articles(session, source=source)
                 
                 logger.info(f"Computing article embeddings for {len(articles)} articles")
                 
@@ -422,11 +414,11 @@ class DataService:
             logger.error(f"Failed to compute article embeddings: {str(e)}", exc_info=True)
             return ResponseDto[dict].fail(1010, f"Computation failed: {str(e)}")
     
-    async def process_articles_without_embeddings(self) -> ResponseDto[dict]:
+    async def process_articles_without_embeddings(self, source: str | None = None) -> ResponseDto[dict]:
         """Find and reprocess articles without embeddings."""
         try:
             async with self._session_factory() as session:
-                articles = await self._article_repository.get_articles_without_embeddings(session)
+                articles = await self._article_repository.get_articles_without_embeddings(session, source=source)
                 
                 total = len(articles)
                 logger.info(f"Found {total} articles without embeddings")
@@ -446,7 +438,10 @@ class DataService:
                     try:
                         logger.info(f"Reprocessing article {article.id}: {article.url}")
                         
-                        response = await self.process_url(ProcessFileDto(url=article.url))
+                        # Never relabel an article if its original scraper is unavailable.
+                        response = await self.process_url(
+                            ProcessFileDto(url=article.url, source=effective_source(article.source))
+                        )
                         
                         if response.status_code == 200:
                             processed += 1
@@ -507,7 +502,8 @@ class DataService:
                     query_embedding=query_embedding,
                     limit=search_dto.limit,
                     threshold=search_dto.threshold,
-                    min_words=search_dto.min_words
+                    min_words=search_dto.min_words,
+                    source=search_dto.source,
                 )
             
             query_duration = time.time() - query_start
@@ -517,19 +513,8 @@ class DataService:
             )
             
             # Build response
-            similar_paragraphs = [
-                SimilarParagraph(
-                    paragraph_id=r['paragraph_id'],
-                    article_id=r['article_id'],
-                    article_title=r['article_title'],
-                    article_url=r['article_url'],
-                    content=r['content'],
-                    similarity_score=r['similarity_score'],
-                    order_index=r['order_index']
-                )
-                for r in results
-            ]
-            
+            similar_paragraphs = [SimilarParagraph(**row) for row in results]
+
             return ResponseDto[SearchSimilarParagraphsResponseDto].success(
                 SearchSimilarParagraphsResponseDto(
                     query_text=search_dto.text,
@@ -543,7 +528,9 @@ class DataService:
                 1013, f"Paragraph search failed: {str(e)}"
             )
     
-    async def get_random_articles(self, limit: int = 10) -> ResponseDto[RandomArticlesResponseDto]:
+    async def get_random_articles(
+        self, limit: int = 10, source: str | None = None
+    ) -> ResponseDto[RandomArticlesResponseDto]:
         """
         Get random articles with their titles, URLs, and SEO metadata.
         
@@ -555,13 +542,14 @@ class DataService:
         """
         try:
             async with self._session_factory() as session:
-                articles = await self._article_repository.get_random_articles(session, limit=limit)
+                articles = await self._article_repository.get_random_articles(session, limit=limit, source=source)
                 
                 random_articles = [
                     RandomArticleDto(
                         id=article.id,
                         title=article.title,
                         url=article.url,
+                        source=effective_source(article.source),
                         author=article.author,
                         seo_meta_description=article.seo_meta_description,
                         seo_meta_keywords=article.seo_meta_keywords,

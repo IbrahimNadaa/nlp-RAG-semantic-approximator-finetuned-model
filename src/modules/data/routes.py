@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Request, Depends
 from ...core.base_dtos import ResponseDto
-from  ...contracts.data import SearchSimilarParagraphsRequestDto , SearchSimilarParagraphsResponseDto
+from ...contracts.data import SearchSimilarParagraphsRequestDto, SearchSimilarParagraphsResponseDto
+from ...contracts.data.article_source import ArticleSource
 from .dtos import (
     ProcessFileDto, 
     ProcessFileResponseDto, 
@@ -88,41 +89,47 @@ async def rebuild_index(request: Request, data_service: DataServiceDep):
 
 
 @router.post("/compute-article-embeddings", response_model=ResponseDto[dict])
-async def compute_article_embeddings(data_service: DataServiceDep):
+async def compute_article_embeddings(
+    data_service: DataServiceDep, source: ArticleSource | None = None
+):
     """
-    Compute article-level embeddings by averaging paragraph embeddings for all articles.
+    Compute article-level embeddings by averaging paragraph embeddings for the selected source or all sources.
     This precomputes article embeddings to speed up similarity searches.
     
     Returns:
         ResponseDto with computation statistics (processed, skipped, errors)
     """
-    return await data_service.compute_article_embeddings()
+    return await data_service.compute_article_embeddings(source=source)
 
 
 @router.post("/process-articles-without-embeddings", response_model=ResponseDto[dict])
-async def process_articles_without_embeddings(data_service: DataServiceDep):
+async def process_articles_without_embeddings(
+    data_service: DataServiceDep, source: ArticleSource | None = None
+):
     """
-    Find and reprocess all articles that don't have embeddings yet.
+    Reprocess articles missing embeddings for the selected source or all sources.
     This is useful for backfilling embeddings for existing articles.
     
     Returns:
         ResponseDto with processing statistics (total_found, processed, failed)
     """
-    return await data_service.process_articles_without_embeddings()
+    return await data_service.process_articles_without_embeddings(source=source)
 
 
 @router.get("/random-articles", response_model=ResponseDto[RandomArticlesResponseDto])
 async def get_random_articles(
     data_service: DataServiceDep,
-    limit: int = 10
+    limit: int = 10,
+    source: ArticleSource | None = None,
 ):
     """
     Get random articles with their titles, URLs, and SEO metadata.
     
     Args:
         limit: Number of random articles to return (default: 10)
+        source: Scraper name. Omit to sample from all sources.
         
     Returns:
         ResponseDto containing list of random articles with SEO metadata
     """
-    return await data_service.get_random_articles(limit=limit)
+    return await data_service.get_random_articles(limit=limit, source=source)

@@ -3,6 +3,7 @@ from typing import Optional, List, Dict, Any
 
 class ProcessFileResponseDto(BaseModel):
     scraped_data: Optional[Dict[str, Any]] = None
+    source: str
     
     # Extracted data fields
     title: Optional[str] = None

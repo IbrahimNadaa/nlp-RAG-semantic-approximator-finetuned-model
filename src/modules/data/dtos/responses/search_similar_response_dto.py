@@ -5,6 +5,7 @@ class SimilarArticle(BaseModel):
     #article_id: int
     title: str
     url: str
+    source: str
     similarity_score: float
     #paragraphs: List[str] = Field(default_factory=list)
     

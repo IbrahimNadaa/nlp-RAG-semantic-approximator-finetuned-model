@@ -31,5 +31,5 @@ class IWebScraper(ABC):
     
     @abstractmethod
     def get_scraper_name(self) -> str:
-        """Return the name/identifier of this scraper implementation."""
+        """Return the stable source identifier stored on articles and used for filtering."""
         pass

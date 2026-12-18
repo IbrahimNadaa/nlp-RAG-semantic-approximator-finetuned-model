@@ -8,6 +8,7 @@ class RandomArticleDto(BaseModel):
     id: int
     title: str
     url: str
+    source: str
     author: Optional[str] = None
     seo_meta_description: Optional[str] = None
     seo_meta_keywords: Optional[str] = None

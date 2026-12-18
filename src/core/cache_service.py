@@ -1,6 +1,7 @@
 import json
 from typing import Optional, List, Any
 import logging
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,7 @@ except ImportError:
 class RedisCacheService:
     """
     Redis cache service for similarity search results.
-    Manages caching with URL and threshold as key components.
+    Separates results by URL, threshold and optional source.
     Gracefully degrades if Redis is not available.
     """
     
@@ -66,24 +67,23 @@ class RedisCacheService:
             except Exception:
                 pass
     
-    def _generate_cache_key(self, url: str, threshold: float = 0.0) -> str:
-        """
-        Generate cache key from URL and threshold.
-        
-        Args:
-            url: Article URL
-            threshold: Similarity threshold
-            
-        Returns:
-            Cache key string
-        """
-        return f"similarity:{url}:{threshold}"
+    @staticmethod
+    def _url_cache_prefix(url: str) -> str:
+        # Escape delimiters and Redis glob characters such as '?' in query strings.
+        return f"similarity:v2:{quote(url, safe='')}:"
+
+    def _generate_cache_key(
+        self, url: str, threshold: float = 0.0, source: Optional[str] = None
+    ) -> str:
+        """An empty source suffix covers all scrapers."""
+        return f"{self._url_cache_prefix(url)}{threshold}:{source or ''}"
     
     async def get_cached_results(
         self, 
         url: str, 
         requested_limit: int,
-        threshold: float = 0.0
+        threshold: float = 0.0,
+        source: Optional[str] = None,
     ) -> Optional[List[dict]]:
         """
         Get cached similarity results.
@@ -93,6 +93,7 @@ class RedisCacheService:
             url: Article URL
             requested_limit: Number of results requested
             threshold: Similarity threshold
+            source: Scraper identifier, or None for all sources
             
         Returns:
             List of similar articles or None if not cached or limit insufficient
@@ -101,7 +102,7 @@ class RedisCacheService:
             return None
         
         try:
-            key = self._generate_cache_key(url, threshold)
+            key = self._generate_cache_key(url, threshold, source)
             cached = await self._redis.get(key)
             
             if cached:
@@ -131,7 +132,8 @@ class RedisCacheService:
         results: List[dict],
         limit: int,
         threshold: float = 0.0,
-        ttl: int = 3600
+        ttl: int = 3600,
+        source: Optional[str] = None,
     ):
         """
         Cache similarity search results.
@@ -143,12 +145,13 @@ class RedisCacheService:
             limit: Number of results (limit used for the search)
             threshold: Similarity threshold
             ttl: Time to live in seconds (default: 1 hour)
+            source: Scraper identifier, or None for all sources
         """
         if not self._connected or not self._redis:
             return
         
         try:
-            key = self._generate_cache_key(url, threshold)
+            key = self._generate_cache_key(url, threshold, source)
             
             # Store both results and the limit
             cache_data = {
@@ -204,8 +207,8 @@ class RedisCacheService:
             return
         
         try:
-            # Find all keys for this URL with any threshold
-            pattern = f"similarity:{url}:*"
+            # Remove every threshold and source for this URL.
+            pattern = f"{self._url_cache_prefix(url)}*"
             deleted_count = 0
             
             async for key in self._redis.scan_iter(match=pattern, count=100):

@@ -9,6 +9,7 @@ class SimilarParagraph(BaseModel):
     paragraph_id: int = Field(..., description="ID of the paragraph")
     article_id: int = Field(..., description="ID of the article containing this paragraph")
     article_title: str = Field(..., description="Title of the article")
+    source: str = Field(..., description="Name of the scraper that collected the article")
     article_url: str = Field(..., description="URL of the article")
     content: str = Field(..., description="Paragraph content")
     similarity_score: float = Field(..., description="Similarity score (0-1)")

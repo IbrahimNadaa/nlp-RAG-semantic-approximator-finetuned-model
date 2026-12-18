@@ -4,6 +4,7 @@ import json
 from typing import Dict, List, Optional, Any
 from urllib.parse import urljoin
 from ....abstractions.interfaces.web_scraper_interface import IWebScraper
+from ....contracts.data.article_source import DEFAULT_ARTICLE_SOURCE
 from ....core.config import get_settings
 
 
@@ -29,7 +30,7 @@ class DefaultWebScraper(IWebScraper):
     
     def get_scraper_name(self) -> str:
         """Return the name of this scraper implementation."""
-        return "defaultWebScraper"
+        return DEFAULT_ARTICLE_SOURCE
     
     async def scrape_url(self, url: str) -> Dict[str, Any]:
         """

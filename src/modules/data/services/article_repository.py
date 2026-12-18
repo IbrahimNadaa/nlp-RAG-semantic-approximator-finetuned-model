@@ -4,14 +4,25 @@ Repository for Article database operations.
 import logging
 from typing import List, Optional, Tuple
 
-from sqlalchemy import select, text
+from sqlalchemy import Select, delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from ....contracts.data.article_source import DEFAULT_ARTICLE_SOURCE, effective_source
 from ....core.config import get_settings
 from ..entities import Article, ArticleParagraph, ArticleEmbedding1024, ParagraphEmbedding1024
 
 logger = logging.getLogger(__name__)
+
+
+def _filter_source(query: Select, source: Optional[str]) -> Select:
+    """Omitted filters include all articles. Legacy NULL rows belong to the default scraper."""
+    if source is None:
+        return query
+    source = effective_source(source)
+    if source == DEFAULT_ARTICLE_SOURCE:
+        return query.where(or_(Article.source == source, Article.source.is_(None)))
+    return query.where(Article.source == source)
 
 
 class ArticleRepository:
@@ -40,7 +51,8 @@ class ArticleRepository:
         self, 
         session: AsyncSession, 
         url: str, 
-        scraped_data: dict
+        scraped_data: dict,
+        source: str,
     ) -> Article:
         """
         Insert or update an article with its SEO data.
@@ -55,6 +67,7 @@ class ArticleRepository:
         meta = seo.get("meta", {})
         
         article_data = {
+            "source": effective_source(source),
             "title": scraped_data.get("title"),
             "author": scraped_data.get("author"),
             "last_update": scraped_data.get("last_update"),
@@ -87,7 +100,10 @@ class ArticleRepository:
         return article
     
     async def delete_paragraphs(self, session: AsyncSession, article_id: int) -> None:
-        """Delete all paragraphs for an article."""
+        """Discard the old text and its vectors before replacing an article."""
+        await session.execute(
+            delete(ArticleEmbedding1024).where(ArticleEmbedding1024.article_id == article_id)
+        )
         # Delete embeddings first (FK constraint)
         await session.execute(
             text("DELETE FROM paragraph_embeddings_1024 WHERE article_id = :article_id"),
@@ -149,30 +165,32 @@ class ArticleRepository:
         
         return [(p.id, p.content) for p in paragraphs]
     
-    async def get_all_articles(self, session: AsyncSession) -> List[Article]:
-        """Get all articles."""
-        result = await session.execute(select(Article))
+    async def get_all_articles(
+        self, session: AsyncSession, source: Optional[str] = None
+    ) -> List[Article]:
+        result = await session.execute(_filter_source(select(Article), source))
         return list(result.scalars().all())
-    
-    async def get_all_articles_with_paragraphs(self, session: AsyncSession) -> List[Article]:
-        """Get all articles with paragraphs eagerly loaded."""
-        result = await session.execute(
-            select(Article)
-            .options(selectinload(Article.paragraphs))
-            .order_by(Article.id)
-        )
+
+    async def get_all_articles_with_paragraphs(
+        self, session: AsyncSession, source: Optional[str] = None
+    ) -> List[Article]:
+        """Get articles with paragraphs eagerly loaded."""
+        query = select(Article).options(selectinload(Article.paragraphs)).order_by(Article.id)
+        result = await session.execute(_filter_source(query, source))
         return list(result.scalars().all())
-    
-    async def get_articles_without_embeddings(self, session: AsyncSession) -> List[Article]:
+
+    async def get_articles_without_embeddings(
+        self, session: AsyncSession, source: Optional[str] = None
+    ) -> List[Article]:
         """Get articles that don't have article-level embeddings."""
         query = select(Article).outerjoin(
             ArticleEmbedding1024,
             ArticleEmbedding1024.article_id == Article.id
         ).where(ArticleEmbedding1024.article_id.is_(None))
-        
-        result = await session.execute(query)
+
+        result = await session.execute(_filter_source(query, source))
         return list(result.scalars().all())
-    
+
     async def get_paragraph_embeddings(
         self, 
         session: AsyncSession, 
@@ -191,36 +209,22 @@ class ArticleRepository:
         query_embedding: List[float],
         exclude_url: str,
         limit: int,
-        threshold: float
+        threshold: float,
+        source: Optional[str] = None,
     ) -> List[dict]:
-        """
-        Search for similar articles using vector similarity.
-        
-        Returns:
-            List of dicts with article_id, title, url, similarity_score, paragraphs
-        """
-        query = text("""
-            SELECT 
-                a.id,
-                a.title,
-                a.url,
-                1 - (ae.embedding <=> :query_embedding) as similarity_score
-            FROM articles a
-            JOIN article_embedding_1024 ae ON a.id = ae.article_id
-            WHERE a.url != :query_url
-            ORDER BY ae.embedding <=> :query_embedding
-            LIMIT :limit
-        """)
-        
-        result = await session.execute(
-            query,
-            {
-                "query_embedding": str(query_embedding),
-                "query_url": exclude_url,
-                "limit": limit
-            }
+        """Rank articles from the selected sources by cosine similarity."""
+        distance = ArticleEmbedding1024.embedding.cosine_distance(query_embedding)
+        query = (
+            select(
+                Article.id, Article.title, Article.url, Article.source,
+                (1 - distance).label("similarity_score"),
+            )
+            .join(ArticleEmbedding1024, ArticleEmbedding1024.article_id == Article.id)
+            .where(Article.url != exclude_url)
         )
-        
+        query = _filter_source(query, source).order_by(distance).limit(limit)
+        result = await session.execute(query)
+
         # Collect article IDs for batch paragraph fetch
         rows = list(result)
         if not rows:
@@ -254,6 +258,7 @@ class ArticleRepository:
                 "article_id": row.id,
                 "title": row.title,
                 "url": row.url,
+                "source": effective_source(row.source),
                 "similarity_score": similarity_score,
                 "paragraphs": paragraphs_by_article.get(row.id, [])
             })
@@ -263,88 +268,45 @@ class ArticleRepository:
     async def get_random_articles(
         self,
         session: AsyncSession,
-        limit: int = 10
+        limit: int = 10,
+        source: Optional[str] = None,
     ) -> List[Article]:
-        """Get random articles from database."""
-        query = text("""
-            SELECT * FROM articles
-            ORDER BY RANDOM()
-            LIMIT :limit
-        """)
-        
-        result = await session.execute(query, {"limit": limit})
-        rows = result.fetchall()
-        
-        # Convert rows to Article objects
-        articles = []
-        for row in rows:
-            article = Article(
-                id=row.id,
-                title=row.title,
-                url=row.url,
-                author=row.author,
-                seo_meta_description=row.seo_meta_description,
-                seo_meta_keywords=row.seo_meta_keywords,
-                seo_title_tag=row.seo_title_tag,
-                seo_canonical=row.seo_canonical,
-                seo_meta_thumbnail=row.seo_meta_thumbnail
-            )
-            articles.append(article)
-        
-        return articles
-    
+        """Sample articles after applying the source filter."""
+        query = _filter_source(select(Article), source).order_by(func.random()).limit(limit)
+        result = await session.execute(query)
+        return list(result.scalars().all())
+
     async def search_similar_paragraphs(
         self,
         session: AsyncSession,
         query_embedding: List[float],
         limit: int = 10,
         threshold: float = 0.0,
-        min_words: int = 10
+        min_words: int = 10,
+        source: Optional[str] = None,
     ) -> List[dict]:
-        """
-        Search for similar paragraphs using vector similarity.
-        
-        Args:
-            session: Database session
-            query_embedding: Query embedding vector
-            limit: Maximum number of paragraphs to return
-            threshold: Minimum similarity score
-            min_words: Minimum word count for paragraphs
-            
-        Returns:
-            List of dicts with paragraph info and similarity scores
-        """
-        query = text("""
-            SELECT 
-                p.id as paragraph_id,
-                p.article_id,
-                p.content,
-                p.order_index,
-                a.title as article_title,
-                a.url as article_url,
-                1 - (pe.embedding <=> :query_embedding) as similarity_score,
-                array_length(string_to_array(p.content, ' '), 1) as word_count
-            FROM article_paragraphs p
-            JOIN paragraph_embeddings_1024 pe ON p.id = pe.paragraph_id
-            JOIN articles a ON p.article_id = a.id
-            WHERE 
-                     ( array_length(string_to_array(p.content, ' '), 1) >= :min_words) AND
-                      1 - (pe.embedding <=> :query_embedding) >= :threshold
-                
-            ORDER BY pe.embedding <=> :query_embedding
-            LIMIT :limit
-        """)
-        
-        result = await session.execute(
-            query,
-            {
-                "query_embedding": str(query_embedding),
-                "limit": limit,
-                "threshold": threshold,
-                "min_words": min_words
-            }
+        """Rank paragraphs using the source of their parent article."""
+        distance = ParagraphEmbedding1024.embedding.cosine_distance(query_embedding)
+        word_count = func.array_length(func.string_to_array(ArticleParagraph.content, " "), 1)
+        query = (
+            select(
+                ArticleParagraph.id.label("paragraph_id"),
+                ArticleParagraph.article_id,
+                ArticleParagraph.content,
+                ArticleParagraph.order_index,
+                Article.title.label("article_title"),
+                Article.url.label("article_url"),
+                Article.source,
+                (1 - distance).label("similarity_score"),
+            )
+            .select_from(ArticleParagraph)
+            .join(ParagraphEmbedding1024, ParagraphEmbedding1024.paragraph_id == ArticleParagraph.id)
+            .join(Article, Article.id == ArticleParagraph.article_id)
+            .where(word_count >= min_words, 1 - distance >= threshold)
         )
-        
+        query = _filter_source(query, source).order_by(distance).limit(limit)
+        result = await session.execute(query)
+
         results = []
         for row in result:
             results.append({
@@ -352,6 +314,7 @@ class ArticleRepository:
                 "article_id": row.article_id,
                 "article_title": row.article_title,
                 "article_url": row.article_url,
+                "source": effective_source(row.source),
                 "content": row.content,
                 "similarity_score": float(row.similarity_score),
                 "order_index": row.order_index
